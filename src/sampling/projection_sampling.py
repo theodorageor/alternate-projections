@@ -27,8 +27,8 @@ import torch
 from torch import Tensor
 from tqdm import tqdm
 
-from precompute_inv import precompute_inv
-from alternating_projections import kernel_proj_vp
+from src.sampling.precompute_inv import precompute_inv
+from src.sampling.alternating_projections import kernel_proj_vp
 
 
 def _finish(params_vec: Tensor, eps: Tensor, projected: Tensor, alpha: float,
@@ -48,6 +48,14 @@ def _finish(params_vec: Tensor, eps: Tensor, projected: Tensor, alpha: float,
     return posterior_samples, metrics
 
 
+def _project_in_groups(eps_like: Tensor, vmap_dim: int, **kw) -> Tensor:
+    """Project the rows of eps_like, `vmap_dim` rows at a time (like the original
+    jax.lax.map over jax.vmap groups). Use vmap_dim=1 for one sample at a time."""
+    vmap_dim = max(1, min(vmap_dim, eps_like.shape[0]))
+    return torch.cat([kernel_proj_vp(group, **kw)
+                      for group in torch.split(eps_like, vmap_dim)])
+
+
 @torch.no_grad()
 def sample_projections(
     model_fn: Callable,
@@ -64,6 +72,7 @@ def sample_projections(
     threshold: float = 1e-3,
     acceleration: bool = False,
     verbose: bool = False,
+    vmap_dim: int = 5,
 ):
     """Projected-posterior samples when all training data fits in memory.
 
@@ -74,13 +83,12 @@ def sample_projections(
     batched_eigvecs, batched_inv_eigvals = precompute_inv(
         model_fn, params_vec, x_train_batched, output_dims, threshold=threshold)
 
-    projected = torch.stack([                                  # replaces jax.vmap
-        kernel_proj_vp(e, model_fn, params_vec, x_train_batched,
-                       batched_eigvecs, batched_inv_eigvals, output_dims,
-                       n_iterations, x_val, acceleration=acceleration,
-                       verbose=verbose)
-        for e in eps
-    ])
+    projected = _project_in_groups(                            # replaces jax.vmap
+        eps, vmap_dim, model_fn=model_fn, params=params_vec,
+        x_train_batched=x_train_batched, batched_eigvecs=batched_eigvecs,
+        batched_inv_eigvals=batched_inv_eigvals, output_dims=output_dims,
+        n_iterations=n_iterations, x_val=x_val, acceleration=acceleration,
+        verbose=verbose)
     return _finish(params_vec, eps, projected, alpha, n_params,
                    use_optimal_alpha, unflatten_fn)
 
@@ -112,6 +120,7 @@ def sample_projections_dataloader(
     threshold: float = 1e-3,
     acceleration: bool = False,
     verbose: bool = False,
+    vmap_dim: int = 5,
 ):
     """Projected-posterior samples for data that comes from a DataLoader.
 
@@ -136,13 +145,12 @@ def sample_projections_dataloader(
         batched_eigvecs, batched_inv_eigvals = precompute_inv(
             model_fn, params_vec, x_train_batched, output_dims, threshold=threshold)
 
-        projected = torch.stack([
-            kernel_proj_vp(p, model_fn, params_vec, x_train_batched,
-                           batched_eigvecs, batched_inv_eigvals, output_dims,
-                           n_iterations, x_val, acceleration=acceleration,
-                           verbose=verbose)
-            for p in projected
-        ])
+        projected = _project_in_groups(
+            projected, vmap_dim, model_fn=model_fn, params=params_vec,
+            x_train_batched=x_train_batched, batched_eigvecs=batched_eigvecs,
+            batched_inv_eigvals=batched_inv_eigvals, output_dims=output_dims,
+            n_iterations=n_iterations, x_val=x_val, acceleration=acceleration,
+            verbose=verbose)
         del x_train_batched, x_data, batched_eigvecs, batched_inv_eigvals
 
     return _finish(params_vec, eps, projected, alpha, n_params,

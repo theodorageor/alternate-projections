@@ -18,7 +18,7 @@ from typing import Callable
 
 import torch
 from torch import Tensor
-from torch.func import jvp, vjp
+from torch.func import jvp, vjp, vmap
 
 
 def _orth_proj_vp(v: Tensor, model_fn: Callable, params: Tensor, x: Tensor,
@@ -57,29 +57,40 @@ def kernel_proj_vp(
     x_val:               a batch of inputs, used only for the printed check
     acceleration:        extrapolation step after each sweep (as in the original
                          code; not described in the paper). Default off.
+
+    `vec` can be one vector (P,) or a stack of vectors (n, P). A stack is
+    projected all at once with torch.func.vmap (the original code does the
+    same with jax.vmap); each row gets exactly the same computation as a
+    single vector would. With a stack, the printed check is the mean over rows.
     """
+    batched = vec.dim() == 2
+    proj = (vmap(_orth_proj_vp, in_dims=(0, None, None, None, None, None, None))
+            if batched else _orth_proj_vp)
+
     v = vec
     for it in range(n_iterations):                      # replaces jax.lax.fori_loop
         Qv = v
         for x, eigvecs, inv_eigvals in zip(x_train_batched, batched_eigvecs,
                                            batched_inv_eigvals):  # replaces jax.lax.scan
-            Qv = _orth_proj_vp(Qv, model_fn, params, x, eigvecs, inv_eigvals, output_dims)
+            Qv = proj(Qv, model_fn, params, x, eigvecs, inv_eigvals, output_dims)
 
         if acceleration:
-            # line search along the direction the sweep moved in
+            # line search along the direction the sweep moved in (row by row)
             d = v - Qv
-            t_k = (v @ d) / (d @ d)
+            t_k = (v * d).sum(-1, keepdim=True) / (d * d).sum(-1, keepdim=True)
             out = t_k * Qv + (1 - t_k) * v
         else:
             out = Qv
 
         if verbose:
             # same quantities as the original jax.debug.print
-            proj_norm = out @ out
-            _, Jv_val = jvp(lambda p: model_fn(p, x_val), (params,), (out,))
-            kernel_norm = torch.linalg.norm(Jv_val)
-            print(f"Iteration: {it} Proj Norm: {proj_norm.item():.6g} "
-                  f"Kernel Check: {(kernel_norm / proj_norm).item():.6g}")
+            rows = out if batched else out.unsqueeze(0)
+            proj_norm = (rows * rows).sum(-1)
+            fn_val = lambda p: model_fn(p, x_val)
+            kernel_norm = torch.stack([torch.linalg.norm(jvp(fn_val, (params,), (r,))[1])
+                                       for r in rows])
+            print(f"Iteration: {it} Proj Norm: {proj_norm.mean().item():.6g} "
+                  f"Kernel Check: {(kernel_norm / proj_norm).mean().item():.6g}")
         v = out
     return v
 

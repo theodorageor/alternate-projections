@@ -20,6 +20,7 @@ Added:
   * --use_optimal_alpha to use the closed-form alpha* instead (what the paper's
     Appendix C.3 says it does for MNIST/FMNIST)
   * --verbose, --device, --data_path, --num_workers
+  * --train_samples: sample on a subset of the training data (small runs)
 Removed: --data_sharding / --num_gpus (JAX multi-GPU), W&B logging.
 """
 import argparse
@@ -57,6 +58,10 @@ parser.add_argument("--vmap_dim", type=int, default=5)
 parser.add_argument("--verbose", action="store_true", default=False, help="print the kernel check every sweep")
 parser.add_argument("--data_path", type=str, default="./data")
 parser.add_argument("--num_workers", type=int, default=4)
+parser.add_argument("--train_samples", default=None, type=int,
+                    help="use a subset of this many training images (as in train_classification). "
+                         "Use the same value and the same seed (--sample_seed = training --seed) "
+                         "so the subset is the one the model was trained on.")
 parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
 
 if __name__ == "__main__":
@@ -73,7 +78,8 @@ if __name__ == "__main__":
     seed = args.sample_seed
     train_loader, val_loader, test_loader = get_dataloaders(
         dataset_name=dataset, train_batch_size=args.macro_batch_size, val_batch_size=args.sample_batch_size,
-        data_path=args.data_path, seed=seed, purp="sample", num_workers=args.num_workers)
+        data_path=args.data_path, seed=seed, purp="sample", num_workers=args.num_workers,
+        n_samples=args.train_samples)
     x_val = next(iter(val_loader))["image"].to(device)
 
     #############
@@ -109,7 +115,7 @@ if __name__ == "__main__":
     elapsed = time.time() - start_time
     print(f"Projection Sampling (for a {n_params} parameter model with {n_iterations} steps, "
           f"{n_samples} samples) took {elapsed:.5f} seconds")
-    metrics.update({"time": elapsed, "num_params": n_params, "num_samples": n_samples,
+    metrics.update({"train_samples": args.train_samples, "time": elapsed, "num_params": n_params, "num_samples": n_samples,
                     "num_iterations": n_iterations, "use_optimal_alpha": args.use_optimal_alpha})
     print("Metrics:", metrics)
 
